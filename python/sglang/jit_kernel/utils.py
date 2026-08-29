@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import functools
+import os
 import pathlib
 from functools import lru_cache
+
+# JIT kernels default to the calling GPU's compute_cap only, which breaks
+# when the same tvm-ffi cache is shared across heterogeneous GPUs (e.g.
+# L40S sm_89 + A6000 sm_86 on the same host). Force a fat multi-arch cubin
+# so any visible GPU on this host can execute.
+os.environ.setdefault("TVM_FFI_CUDA_ARCH_LIST", "8.6 8.9")
 from typing import TYPE_CHECKING, Any, Callable, List, Tuple, TypeAlias, TypeVar, Union
 
 import torch

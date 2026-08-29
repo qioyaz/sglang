@@ -194,6 +194,42 @@ def _get_quantization_config(
     remap_prefix: Dict[str, str] | None = None,
 ) -> Optional[QuantizationConfig]:
     """Get the quantization config."""
+    extra_config = load_config.model_loader_extra_config or {}
+    if "gguf_expert_overlay" in extra_config:
+        if model_config.quantization is not None:
+            raise ValueError(
+                "gguf_expert_overlay cannot be combined with --quantization; "
+                f"got {model_config.quantization!r}"
+            )
+        from sglang.srt.model_loader.gguf_expert_overlay import (
+            GGUFExpertOverlayConfig,
+            GGUFExpertOverlaySpec,
+        )
+
+        quant_config = GGUFExpertOverlayConfig(
+            GGUFExpertOverlaySpec.from_extra(extra_config["gguf_expert_overlay"])
+        )
+        if not _is_npu:
+            major, minor = get_device_capability()
+            if major is not None and minor is not None:
+                assert 0 <= minor < 10
+                capability = major * 10 + minor
+                if capability < quant_config.get_min_capability():
+                    raise ValueError(
+                        f"The quantization method {quant_config.get_name()} "
+                        "is not supported for the current GPU. "
+                        f"Minimum capability: {quant_config.get_min_capability()}. "
+                        f"Current capability: {capability}."
+                    )
+        supported_dtypes = quant_config.get_supported_act_dtypes()
+        if model_config.dtype not in supported_dtypes:
+            raise ValueError(
+                f"{model_config.dtype} is not supported for quantization "
+                f"method {quant_config.get_name()}. Supported dtypes: "
+                f"{supported_dtypes}"
+            )
+        return quant_config
+
     if model_config.quantization is not None:
         quant_config = get_quant_config(
             model_config, load_config, packed_modules_mapping, remap_prefix
@@ -332,8 +368,12 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        extra_config = load_config.model_loader_extra_config
-        allowed_keys = {"enable_multithread_load", "num_threads"}
+        extra_config = load_config.model_loader_extra_config or {}
+        allowed_keys = {
+            "enable_multithread_load",
+            "num_threads",
+            "gguf_expert_overlay",
+        }
         unexpected_keys = set(extra_config.keys()) - allowed_keys
 
         if unexpected_keys:
@@ -645,9 +685,29 @@ class DefaultModelLoader(BaseModelLoader):
                     self.load_config,
                 )
 
-            self.load_weights_and_postprocess(
-                model, self._get_all_weights(model_config, model), target_device
-            )
+            overlay_state = None
+            extra_config = self.load_config.model_loader_extra_config or {}
+            if "gguf_expert_overlay" in extra_config:
+                from sglang.srt.model_loader.gguf_expert_overlay import (
+                    get_gguf_expert_overlay_spec,
+                    prepare_gguf_expert_overlay,
+                )
+
+                overlay_spec = get_gguf_expert_overlay_spec(self.load_config)
+                assert overlay_spec is not None
+                overlay_state = prepare_gguf_expert_overlay(
+                    model=model,
+                    model_config=model_config,
+                    load_config=self.load_config,
+                    target_device=target_device,
+                    overlay_spec=overlay_spec,
+                )
+            weights = self._get_all_weights(model_config, model)
+            if overlay_state is not None:
+                weights = overlay_state.filter_hf_weights(weights)
+            self.load_weights_and_postprocess(model, weights, target_device)
+            if overlay_state is not None:
+                overlay_state.finalize(model)
 
         return model.eval()
 

@@ -2743,7 +2743,19 @@ class Scheduler(
         elif action == ExpertDistributionReqType.STOP_RECORD:
             get_global_expert_distribution_recorder().stop_record()
         elif action == ExpertDistributionReqType.DUMP_RECORD:
-            get_global_expert_distribution_recorder().dump_record()
+            # Formal timed arms use this control message to flush PathB after
+            # request timing, without enabling a route recorder on the hot path.
+            if self.server_args.expert_distribution_recorder_mode is not None:
+                get_global_expert_distribution_recorder().dump_record()
+            try:
+                from sglang_integration import dump_global_path_b_artifacts
+
+                dumped = dump_global_path_b_artifacts()
+            except Exception:
+                logger.debug('failed to dump PathB artifacts with expert distribution record', exc_info=True)
+            else:
+                if dumped:
+                    logger.info('dumped PathB artifacts with expert distribution record: %s', dumped)
         else:
             raise ValueError(f"Unrecognized ExpertDistributionReq value: {recv_req=}")
         return ExpertDistributionReqOutput()

@@ -33,6 +33,50 @@ from sglang.srt.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+
+# ---- Path B (kt-kernel) integration — opt-in via KT_PATH_B_GGUF_PATH ----
+# Observation-only in Step 4b.0: when the env var is set, routing is
+# recorded and migrations happen in the background, but SGLang's existing
+# MoE compute is unchanged. Active substitution lands in Step 4b.1.
+try:
+    import os as _path_b_os
+    import sys as _path_b_sys
+    _KT_PY = _path_b_os.environ.get(
+        "KT_PATH_B_KT_KERNEL_PY",
+        "/home4T/zqy/ktransformers/kt-kernel/python",
+    )
+    if _KT_PY not in _path_b_sys.path:
+        _path_b_sys.path.insert(0, _KT_PY)
+    import sglang_integration as _path_b_int  # noqa: N816
+    _HAS_PATH_B = True
+except ImportError as _path_b_ie:
+    # Narrow catch: Path B is optional, and a missing module is the ONLY
+    # legitimate reason to disable it silently. Any other failure
+    # (NameError, AttributeError, RuntimeError) indicates a real bug in
+    # the integration and must surface, not be swallowed.
+    _path_b_int = None
+    _HAS_PATH_B = False
+    # EXCEPT: if the user explicitly requested Path B via
+    # KT_PATH_B_GGUF_PATH, a missing module is NOT a legitimate silent
+    # disable — the user asked for the feature and isn't getting it.
+    # Fail loudly with a message that names the paths involved.
+    if _path_b_os.environ.get("KT_PATH_B_GGUF_PATH"):
+        raise RuntimeError(
+            f"KT_PATH_B_GGUF_PATH is set but `sglang_integration` could "
+            f"not be imported from {_KT_PY!r}: {_path_b_ie}. "
+            f"Either set KT_PATH_B_KT_KERNEL_PY to point at the correct "
+            f"kt-kernel/python directory, or unset KT_PATH_B_GGUF_PATH "
+            f"to disable Path B."
+        ) from _path_b_ie
+
+# Path B reshuffle mode (production). The legacy KT_PATH_B_ACTIVE
+# (hybrid_forward substitution) path is deprecated — see the 2026-04-17
+# "Architectural pivot" entry in BUILD_LOG.md for why reshuffle over
+# SGLang's existing infrastructure is the production surface.
+_PATH_B_RESHUFFLE_MODE = (
+    _path_b_os.environ.get("KT_PATH_B_RESHUFFLE", "").strip().lower()
+    in ("1", "true", "yes", "on")
+)
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.communicator import LayerCommunicator, LayerScatterModes
@@ -301,6 +345,24 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
+        # ==== TRACE HOOK (qwen3_moe gate trace) ====
+        try:
+            import os as _os
+            if _os.environ.get('QWEN3_TRACE_DIR'):
+                import sys as _sys
+                if '/home4T/zqy/cxl_pim_moe_research/trace_collect' not in _sys.path:
+                    _sys.path.insert(0, '/home4T/zqy/cxl_pim_moe_research/trace_collect')
+                from trace_collector import get_collector, install as _install
+                _c = get_collector() or _install(_os.environ['QWEN3_TRACE_DIR'])
+                if _c and _c.enabled:
+                    _c.record(self.layer_id, hidden_states, topk_output, router_logits)
+        except Exception as _e:
+            print('[trace hook err]', _e, flush=True)
+        # ==== END TRACE HOOK ====
+        # NOTE: Under Path B reshuffle mode, routing observation is captured
+        # directly inside `KTEPWrapperMethod.apply` via the graph-safe
+        # obs-buffer write — no hook is needed here. See kt_ep_wrapper.py
+        # and sglang_integration.py's `tick_between_forwards`.
         final_hidden_states = self.experts(hidden_states, topk_output)
         if (
             self.tp_size > 1
@@ -308,7 +370,9 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             and not use_reduce_scatter
             and not should_use_flashinfer_cutlass_moe_fp4_allgather()
         ):
-            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+            final_hidden_states = tensor_model_parallel_all_reduce(
+                final_hidden_states
+            )
 
         return final_hidden_states.view(num_tokens, hidden_dim)
 
@@ -910,6 +974,24 @@ class Qwen3MoeForCausalLM(nn.Module):
             use_attn_tp_group=get_global_server_args().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(config)
+        # ---- Path B integration bootstrap (opt-in via KT_PATH_B_GGUF_PATH) ----
+        # Reshuffle mode is the production path; `try_prepare_from_env`
+        # returns an UNFINALIZED integration which each MoE layer's
+        # `KTEPWrapperMethod.process_weights_after_loading` finalizes by
+        # calling `attach_layer` + `attach_layer_driver`. Runner-level
+        # tick in `ModelRunner._forward_raw` drives observation + reshuffle.
+        if _HAS_PATH_B and _PATH_B_RESHUFFLE_MODE:
+            _path_b_int.try_prepare_from_env(
+                num_layers=config.num_hidden_layers,
+                num_experts=config.num_experts,
+                hidden_size=config.hidden_size,
+                moe_intermediate_size=config.moe_intermediate_size,
+                device=torch.device(
+                    "cuda",
+                    torch.cuda.current_device() if torch.cuda.is_available() else 0,
+                ),
+                first_moe_layer=0,
+            )
         self.capture_aux_hidden_states = False
 
     def get_input_embeddings(self) -> nn.Embedding:
@@ -924,6 +1006,12 @@ class Qwen3MoeForCausalLM(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> torch.Tensor:
+        # NOTE: Under Path B reshuffle mode, begin_step / observe / step_end
+        # / abort_step are driven at ModelRunner._forward_raw (OUTSIDE the
+        # captured CUDA graph) via `path_b_tick_before_forward` — moving
+        # that logic here would put it inside the captured region and
+        # force `--disable-cuda-graph`. See sglang_integration.py's
+        # `tick_between_forwards` for the replacement flow.
         hidden_states = self.model(
             input_ids,
             positions,
@@ -953,6 +1041,10 @@ class Qwen3MoeForCausalLM(nn.Module):
         input_embeds: torch.Tensor = None,
     ):
         start, end = split_interval
+        # NOTE: Under Path B reshuffle mode, split-prefill tick bookkeeping
+        # is handled at ModelRunner._forward_raw — tick treats any non-
+        # decode forward as "zero out obs buffers + skip consume" so
+        # prefill routing can't leak into the EMA. See `tick_between_forwards`.
         # embed
         if start == 0:
             if input_embeds is None:

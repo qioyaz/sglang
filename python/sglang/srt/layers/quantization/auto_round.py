@@ -14,7 +14,22 @@ from sglang.srt.layers.quantization.utils import get_scalar_types
 ScalarType, scalar_types = get_scalar_types()
 
 
-from sglang.srt.layers.linear import LinearBase, UnquantizedLinearMethod
+# Import moved inside functions to break circular import with linear.py -> quantization/__init__
+
+_linear_cache = None
+def _get_linear_classes():
+    global _linear_cache
+    if _linear_cache is None:
+        from sglang.srt.layers.linear import LinearBase as _LB, UnquantizedLinearMethod as _ULM
+        _linear_cache = (_LB, _ULM)
+    return _linear_cache
+
+class _LazyLinearBase:
+    def __instancecheck__(self, obj):
+        return isinstance(obj, _get_linear_classes()[0])
+
+LinearBase = _LazyLinearBase()
+UnquantizedLinearMethod = lambda *a, **kw: _get_linear_classes()[1](*a, **kw)
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 
 

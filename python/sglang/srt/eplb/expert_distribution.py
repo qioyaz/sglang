@@ -89,7 +89,9 @@ class ExpertDistributionRecorder(ABC):
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):
         yield {}
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
+    def on_select_experts(
+        self, topk_ids: torch.Tensor, topk_weights: Optional[torch.Tensor] = None
+    ):
         pass
 
     def on_deepep_dispatch_normal(
@@ -223,8 +225,12 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
             self._gpu_expert_mask_accumulator.append(gpu_mask_data)
             self._gpu_expert_mask_gatherer.reset()
 
-    def on_select_experts(self, topk_ids: torch.Tensor):
-        self._on_hook("on_select_experts", topk_ids=topk_ids)
+    def on_select_experts(
+        self, topk_ids: torch.Tensor, topk_weights: Optional[torch.Tensor] = None
+    ):
+        self._on_hook(
+            "on_select_experts", topk_ids=topk_ids, topk_weights=topk_weights
+        )
 
     def on_deepep_dispatch_normal(
         self,
@@ -391,7 +397,12 @@ class _SinglePassGatherer(ABC):
     def on_forward_pass_start(self, forward_batch: ForwardBatch):
         pass
 
-    def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
+    def on_select_experts(
+        self,
+        layer_idx: int,
+        topk_ids: torch.Tensor,
+        topk_weights: Optional[torch.Tensor] = None,
+    ):
         pass
 
     def on_deepep_dispatch_normal(
@@ -438,6 +449,16 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
             dtype=torch.int32,
             device=server_args.device,
         )
+        self._topk_weights_of_layer = torch.full(
+            (
+                expert_location_metadata.num_layers,
+                server_args.chunked_prefill_size * 8,
+                self._TOP_K_NUM,
+            ),
+            float("nan"),
+            dtype=torch.float32,
+            device=server_args.device,
+        )
         self._misc_objects: List[Dict[str, Any]] = []
         assert (
             not server_args.enable_two_batch_overlap
@@ -455,10 +476,60 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
             forward_mode=forward_batch.forward_mode.value,
         )
 
-    def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
+    def on_select_experts(
+        self,
+        layer_idx: int,
+        topk_ids: torch.Tensor,
+        topk_weights: Optional[torch.Tensor] = None,
+    ):
+        # Normalize to 2D [tokens, top_k]. Some model paths produce >2D tensors.
+        if topk_ids.dim() > 2:
+            topk_ids = topk_ids.reshape(-1, topk_ids.shape[-1])
+        if topk_weights is not None and topk_weights.dim() > 2:
+            topk_weights = topk_weights.reshape(-1, topk_weights.shape[-1])
+        # Lazily resize the per-layer buffer if the model's top_k doesn't match
+        # the hardcoded _TOP_K_NUM=8 default (e.g. Mixtral top-k=2).
+        actual_top_k = topk_ids.shape[1] if topk_ids.dim() == 2 else 1
+        if self._topk_ids_of_layer.shape[-1] != actual_top_k:
+            # Preserve the -1 sentinel that reset() writes: layers never visited in
+            # a pass (e.g. DSV2-Lite layer 0 is dense) must read as -1, not 0.
+            # Using zeros here caused spurious "all tokens routed to expert 0" for
+            # dense-layer slots on the first pass after server start.
+            self._topk_ids_of_layer = torch.full(
+                (
+                    self._topk_ids_of_layer.shape[0],
+                    self._topk_ids_of_layer.shape[1],
+                    actual_top_k,
+                ),
+                -1,
+                dtype=self._topk_ids_of_layer.dtype,
+                device=self._topk_ids_of_layer.device,
+            )
+            self._topk_weights_of_layer = torch.full(
+                (
+                    self._topk_weights_of_layer.shape[0],
+                    self._topk_weights_of_layer.shape[1],
+                    actual_top_k,
+                ),
+                float("nan"),
+                dtype=self._topk_weights_of_layer.dtype,
+                device=self._topk_weights_of_layer.device,
+            )
         self._topk_ids_of_layer[layer_idx, : topk_ids.shape[0], : topk_ids.shape[1]] = (
             topk_ids
         )
+        if topk_weights is not None:
+            if topk_weights.dim() != 2:
+                raise ValueError(
+                    f"topk_weights expects 2D tensor after normalization, got {topk_weights.dim()}D"
+                )
+            if topk_weights.shape != topk_ids.shape:
+                raise ValueError(
+                    f"topk_weights shape {tuple(topk_weights.shape)} does not match topk_ids {tuple(topk_ids.shape)}"
+                )
+            self._topk_weights_of_layer[
+                layer_idx, : topk_weights.shape[0], : topk_weights.shape[1]
+            ] = topk_weights.to(torch.float32)
 
     def on_deepep_dispatch_normal(
         self,
@@ -479,6 +550,7 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
 
     def reset(self):
         self._topk_ids_of_layer[...] = -1
+        self._topk_weights_of_layer[...] = float("nan")
         self._misc_objects.clear()
         self._metadata = None
 
@@ -495,6 +567,7 @@ class _DetailSinglePassGatherer(_SinglePassGatherer):
         return dict(
             **self._metadata,
             topk_ids_of_layer=self._topk_ids_of_layer[:, :num_tokens, :].clone().cpu(),
+            topk_weights_of_layer=self._topk_weights_of_layer[:, :num_tokens, :].clone().cpu(),
             misc_objects=self._misc_objects,
             global_physical_count=global_physical_count,
         )
@@ -569,7 +642,12 @@ class _SelectExpertsSinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
         super().__init__(*args, **kwargs, enable_global_physical_experts=True)
 
     # can optimize (e.g. fuse / compile)
-    def on_select_experts(self, layer_idx: int, topk_ids: torch.Tensor):
+    def on_select_experts(
+        self,
+        layer_idx: int,
+        topk_ids: torch.Tensor,
+        topk_weights: Optional[torch.Tensor] = None,
+    ):
         topk_ids = topk_ids.flatten()
         mask = topk_ids != -1
         self._data[layer_idx, :].scatter_add_(

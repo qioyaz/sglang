@@ -23,11 +23,45 @@ import torch
 from torch import nn
 from transformers import MixtralConfig
 
+# ---- Path B (kt-kernel) integration — opt-in via KT_PATH_B_GGUF_PATH ----
+# Production surface is reshuffle mode (KT_PATH_B_RESHUFFLE=1): routing
+# observation is captured inside KTEPWrapperMethod.apply via a CUDA-graph-
+# safe obs buffer, and ModelRunner._forward_raw drives the decide+install
+# tick between replays. See sglang_integration.py::tick_between_forwards.
+try:
+    import os as _path_b_os
+    import sys as _path_b_sys
+    _KT_PY = _path_b_os.environ.get(
+        "KT_PATH_B_KT_KERNEL_PY",
+        "/home4T/zqy/ktransformers/kt-kernel/python",
+    )
+    if _KT_PY not in _path_b_sys.path:
+        _path_b_sys.path.insert(0, _KT_PY)
+    import sglang_integration as _path_b_int  # noqa: N816
+    _HAS_PATH_B = True
+except ImportError as _path_b_ie:
+    _path_b_int = None
+    _HAS_PATH_B = False
+    if _path_b_os.environ.get("KT_PATH_B_GGUF_PATH"):
+        raise RuntimeError(
+            f"KT_PATH_B_GGUF_PATH is set but `sglang_integration` could "
+            f"not be imported from {_KT_PY!r}: {_path_b_ie}. "
+            f"Set KT_PATH_B_KT_KERNEL_PY to the correct kt-kernel/python "
+            f"directory, or unset KT_PATH_B_GGUF_PATH to disable Path B."
+        ) from _path_b_ie
+
+_PATH_B_RESHUFFLE_MODE = (
+    _path_b_os.environ.get("KT_PATH_B_RESHUFFLE", "").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+
 from sglang.srt.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     QKVParallelLinear,
@@ -315,10 +349,11 @@ class MixtralModel(nn.Module):
             residual = pp_proxy_tensors["residual"]
 
         for i in range(self.start_layer, self.end_layer):
-            layer = self.layers[i]
-            hidden_states, residual = layer(
-                positions, hidden_states, forward_batch, residual
-            )
+            with get_global_expert_distribution_recorder().with_current_layer(i):
+                layer = self.layers[i]
+                hidden_states, residual = layer(
+                    positions, hidden_states, forward_batch, residual
+                )
 
         if not self.pp_group.is_last_rank:
             return PPProxyTensors(
@@ -352,6 +387,30 @@ class MixtralForCausalLM(nn.Module):
             config.vocab_size, config.hidden_size, prefix=add_prefix("lm_head", prefix)
         )
         self.logits_processor = LogitsProcessor(config)
+
+        # ---- Path B integration bootstrap (production: reshuffle mode) ----
+        # No-op unless KT_PATH_B_GGUF_PATH and KT_PATH_B_RESHUFFLE=1 are set.
+        # `try_prepare_from_env` returns an UNFINALIZED integration; each
+        # MoE layer's KTEPWrapperMethod.process_weights_after_loading calls
+        # attach_layer + attach_layer_driver, finalizing on the last one.
+        # Runner-level tick in ModelRunner._forward_raw drives observation
+        # + reshuffle so this model's forward() stays Path-B-free.
+        if _HAS_PATH_B and _PATH_B_RESHUFFLE_MODE:
+            _path_b_int.try_prepare_from_env(
+                num_layers=config.num_hidden_layers,
+                # Mixtral exposes expert count as `num_local_experts` and
+                # the per-expert inner dim as `intermediate_size` (NOT
+                # `moe_intermediate_size` — Mixtral's MLP == MoE).
+                num_experts=config.num_local_experts,
+                hidden_size=config.hidden_size,
+                moe_intermediate_size=config.intermediate_size,
+                device=torch.device(
+                    "cuda",
+                    torch.cuda.current_device() if torch.cuda.is_available() else 0,
+                ),
+                # Mixtral is MoE from layer 0 (no dense prefix).
+                first_moe_layer=0,
+            )
 
     @torch.no_grad()
     def forward(
@@ -473,6 +532,14 @@ class MixtralForCausalLM(nn.Module):
                         weight_loader(param, loaded_weight)
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        return ModelConfigForExpertLocation(
+            num_layers=config.num_hidden_layers,
+            num_logical_experts=config.num_local_experts,
+            num_groups=None,
+        )
 
 
 EntryClass = MixtralForCausalLM

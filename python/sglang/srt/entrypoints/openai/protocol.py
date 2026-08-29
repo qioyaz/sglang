@@ -17,7 +17,17 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeAlias, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypeAlias,
+    Union,
+)
 
 from openai.types.responses import (
     ResponseFunctionToolCall,
@@ -38,9 +48,9 @@ from pydantic import (
 )
 from typing_extensions import Literal
 
-try:
+if TYPE_CHECKING:
     from xgrammar import StructuralTag
-except:
+else:
     StructuralTag = Any
 
 from sglang.utils import convert_json_schema_to_str

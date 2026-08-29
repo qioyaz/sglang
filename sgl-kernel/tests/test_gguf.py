@@ -12,9 +12,11 @@ from sgl_kernel import (
     ggml_dequantize,
     ggml_moe_a8,
     ggml_moe_a8_vec,
+    ggml_moe_a8_vec_residual,
     ggml_moe_get_block_size,
     ggml_mul_mat_a8,
     ggml_mul_mat_vec_a8,
+    ggml_mul_mat_vec_a8_residual,
 )
 
 GGUF_SAMPLE = snapshot_download("Isotr0py/test-gguf-sample")
@@ -160,6 +162,94 @@ def test_mmq(
         torch.testing.assert_close(
             output, ref_output, atol=atols[dtype], rtol=rtols[dtype]
         )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 6, 81])
+@pytest.mark.parametrize(
+    "quant_type",
+    [
+        GGMLQuantizationType.Q8_0,
+        GGMLQuantizationType.Q4_K,
+        GGMLQuantizationType.Q6_K,
+    ],
+)
+@torch.inference_mode()
+def test_linear_mmvq_residual_q8_1(num_tokens: int, quant_type: GGMLQuantizationType):
+    """The accurate linear MMVQ API supports shared-expert Q8_0 weights."""
+    hidden_size = 256
+    dtype = torch.bfloat16
+    tensors = get_gguf_sample_tensors(hidden_size, quant_type)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(
+        (num_tokens, hidden_size),
+        dtype=dtype,
+        device="cuda",
+        generator=generator,
+    )
+
+    for tensor in tensors:
+        weight = torch.tensor(dequantize(tensor.data, quant_type), device="cuda").to(
+            dtype
+        )
+        qweight = torch.tensor(tensor.data, device="cuda")
+        reference = x @ weight.T
+        baseline = ggml_mul_mat_vec_a8(qweight, x, quant_type, weight.shape[0])
+        accurate = ggml_mul_mat_vec_a8_residual(qweight, x, quant_type, weight.shape[0])
+
+        def nrmse(output: torch.Tensor) -> torch.Tensor:
+            numerator = torch.linalg.vector_norm((output - reference).float())
+            denominator = torch.linalg.vector_norm(reference.float()).clamp_min(1e-12)
+            return numerator / denominator
+
+        assert accurate.shape == reference.shape
+        assert torch.isfinite(accurate).all()
+        assert nrmse(accurate) <= nrmse(baseline) + 5e-4
+
+
+@pytest.mark.parametrize("num_tokens", [1, 6, 81])
+@pytest.mark.parametrize(
+    "quant_type", [GGMLQuantizationType.Q4_K, GGMLQuantizationType.Q6_K]
+)
+@torch.inference_mode()
+def test_moe_mmvq_residual_q8_1(num_tokens: int, quant_type: GGMLQuantizationType):
+    """The accurate MMVQ API also covers Step92-sized prefill token counts."""
+    hidden_size = 256
+    dtype = torch.bfloat16
+    tensors = get_gguf_sample_tensors(hidden_size, quant_type)
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(
+        (num_tokens, hidden_size),
+        dtype=dtype,
+        device="cuda",
+        generator=generator,
+    )
+    topk_ids = torch.zeros((num_tokens, 1), dtype=torch.int32, device="cuda")
+
+    for tensor in tensors:
+        weight = torch.tensor(dequantize(tensor.data, quant_type), device="cuda").to(
+            dtype
+        )
+        qweight = torch.tensor(tensor.data, device="cuda").unsqueeze(0)
+        reference = x @ weight.T
+        baseline = ggml_moe_a8_vec(
+            x, qweight, topk_ids, 1, quant_type, weight.shape[0], num_tokens
+        )
+        accurate = ggml_moe_a8_vec_residual(
+            x, qweight, topk_ids, 1, quant_type, weight.shape[0], num_tokens
+        )
+        accurate_linear = ggml_mul_mat_vec_a8_residual(
+            qweight[0], x, quant_type, weight.shape[0]
+        )
+
+        def nrmse(output: torch.Tensor) -> torch.Tensor:
+            numerator = torch.linalg.vector_norm((output - reference).float())
+            denominator = torch.linalg.vector_norm(reference.float()).clamp_min(1e-12)
+            return numerator / denominator
+
+        assert accurate.shape == reference.shape
+        assert torch.isfinite(accurate).all()
+        assert nrmse(accurate) <= nrmse(baseline) + 5e-4
+        torch.testing.assert_close(accurate, accurate_linear, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

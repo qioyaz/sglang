@@ -855,6 +855,8 @@ ggml_dequantize(torch::Tensor W, int64_t type, int64_t m, int64_t n, std::option
 
 torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W, torch::Tensor X, int64_t type, int64_t row);
 
+torch::Tensor ggml_mul_mat_vec_a8_residual(torch::Tensor W, torch::Tensor X, int64_t type, int64_t row);
+
 torch::Tensor ggml_mul_mat_a8(torch::Tensor W, torch::Tensor X, int64_t type, int64_t row);
 
 torch::Tensor ggml_moe_a8(
@@ -870,6 +872,27 @@ torch::Tensor ggml_moe_a8(
 
 torch::Tensor ggml_moe_a8_vec(
     torch::Tensor X, torch::Tensor W, torch::Tensor topk_ids, int64_t top_k, int64_t type, int64_t row, int64_t tokens);
+
+torch::Tensor ggml_moe_a8_vec_residual(
+    torch::Tensor X,
+    torch::Tensor W,
+    torch::Tensor topk_ids,
+    int64_t top_k,
+    int64_t type,
+    int64_t row,
+    int64_t tokens);
+
+torch::Tensor ggml_mul_mat_vec_bf16(torch::Tensor W, torch::Tensor X, int64_t type, int64_t row);
+
+torch::Tensor ggml_moe_bf16_vec(
+    torch::Tensor X,
+    torch::Tensor W,
+    torch::Tensor topk_ids,
+    std::optional<torch::Tensor> topk_weights,
+    int64_t top_k,
+    int64_t type,
+    int64_t row,
+    int64_t tokens);
 
 int64_t ggml_moe_get_block_size(int64_t type);
 

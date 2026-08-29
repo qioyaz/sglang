@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass
 from enum import IntEnum, auto
 from typing import (
@@ -65,6 +66,259 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+_ROUTE_FORCE_UNAVAILABLE = object()
+_ROUTE_FORCE_STATE = None
+
+
+def _route_force_state():
+    """Lazy diagnostic-only route stream loaded from a per-token recorder dump."""
+    global _ROUTE_FORCE_STATE
+    if _ROUTE_FORCE_STATE is _ROUTE_FORCE_UNAVAILABLE:
+        return None
+    if _ROUTE_FORCE_STATE is not None:
+        return _ROUTE_FORCE_STATE
+    path = os.environ.get("SGLANG_ROUTE_FORCE_RECORDER_PATH")
+    if not path:
+        return None
+    strict = os.environ.get("SGLANG_ROUTE_FORCE_STRICT", "0").lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+    try:
+        obj = torch.load(path, map_location="cpu", weights_only=False)
+        records = obj.get("records") if isinstance(obj, dict) else obj
+        if not isinstance(records, list):
+            raise TypeError(f"recorder {path} does not contain a records list")
+        offset = int(os.environ.get("SGLANG_ROUTE_FORCE_RECORD_OFFSET", "0"))
+        max_records_env = os.environ.get("SGLANG_ROUTE_FORCE_MAX_RECORDS")
+        max_records = int(max_records_env) if max_records_env else None
+        physical_to_logical = (
+            obj.get("last_physical_to_logical_map") if isinstance(obj, dict) else None
+        )
+        _ROUTE_FORCE_STATE = {
+            "path": path,
+            "records": records,
+            "physical_to_logical": physical_to_logical,
+            "record_idx": offset,
+            "offset": offset,
+            "max_records": max_records,
+            "last_layer": None,
+            "strict": strict,
+            "forced_calls": 0,
+        }
+        print(
+            f"[route-force] loaded {len(records)} records from {path} "
+            f"offset={offset} strict={strict}",
+            flush=True,
+        )
+        return _ROUTE_FORCE_STATE
+    except Exception as exc:
+        if strict:
+            raise
+        print(f"[route-force] disabled after load failure: {exc}", flush=True)
+        _ROUTE_FORCE_STATE = _ROUTE_FORCE_UNAVAILABLE
+        return None
+
+
+def _route_force_fail(state, message: str):
+    if state.get("strict"):
+        raise RuntimeError(f"route-force failed: {message}")
+    calls = int(state.get("failed_calls", 0)) + 1
+    state["failed_calls"] = calls
+    if calls <= 3:
+        print(f"[route-force] skip: {message}", flush=True)
+    return None
+
+
+def _route_force_weights_for_ids(
+    state,
+    logical_ids: torch.Tensor,
+    forced_valid: torch.Tensor,
+    topk_weights: torch.Tensor,
+    router_logits: torch.Tensor,
+    renormalize: bool,
+    scoring_func: str,
+) -> torch.Tensor:
+    if logical_ids is None or router_logits is None:
+        return topk_weights
+    if logical_ids.dim() != topk_weights.dim():
+        forced = _route_force_fail(
+            state,
+            f"weight dim mismatch logical={tuple(logical_ids.shape)} weights={tuple(topk_weights.shape)}",
+        )
+        return topk_weights if forced is None else topk_weights
+    if tuple(int(x) for x in logical_ids.shape) != tuple(int(x) for x in topk_weights.shape):
+        forced = _route_force_fail(
+            state,
+            f"weight shape mismatch logical={tuple(logical_ids.shape)} weights={tuple(topk_weights.shape)}",
+        )
+        return topk_weights if forced is None else topk_weights
+
+    logical_dev = logical_ids.to(device=router_logits.device, dtype=torch.long)
+    valid_dev = forced_valid.to(device=router_logits.device)
+    num_experts = int(router_logits.shape[-1])
+    if bool(torch.any((logical_dev < 0) | (logical_dev >= num_experts)).item()):
+        forced = _route_force_fail(
+            state,
+            f"forced logical ids outside router logits range num_experts={num_experts}",
+        )
+        return topk_weights if forced is None else topk_weights
+
+    if scoring_func == "softmax":
+        scores = router_logits.float().softmax(dim=-1)
+    elif scoring_func == "sigmoid":
+        scores = router_logits.float().sigmoid()
+    else:
+        forced = _route_force_fail(state, f"unsupported scoring_func={scoring_func!r}")
+        return topk_weights if forced is None else topk_weights
+
+    forced_weights = scores.gather(-1, logical_dev).to(device=topk_weights.device)
+    valid_weights = valid_dev.to(device=topk_weights.device)
+    if renormalize:
+        denom = torch.where(
+            valid_weights,
+            forced_weights.float(),
+            torch.zeros_like(forced_weights, dtype=torch.float32),
+        ).sum(dim=-1, keepdim=True).clamp_min(1e-20)
+        forced_weights = (forced_weights.float() / denom).to(dtype=topk_weights.dtype)
+    else:
+        forced_weights = forced_weights.to(dtype=topk_weights.dtype)
+    return torch.where(valid_weights, forced_weights, topk_weights)
+
+
+def _maybe_force_route_topk(
+    layer_id: Optional[int],
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    router_logits: torch.Tensor,
+    expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
+    renormalize: bool = True,
+    scoring_func: str = "softmax",
+):
+    state = _route_force_state()
+    if state is None or layer_id is None:
+        return topk_weights, topk_ids
+
+    layer = int(layer_id)
+    last_layer = state.get("last_layer")
+    if last_layer is None:
+        state["last_layer"] = layer
+    elif layer <= int(last_layer):
+        state["record_idx"] = int(state["record_idx"]) + 1
+        state["last_layer"] = layer
+    else:
+        state["last_layer"] = layer
+
+    idx = int(state["record_idx"])
+    max_records = state.get("max_records")
+    if max_records is not None and idx >= int(state["offset"]) + int(max_records):
+        return topk_weights, topk_ids
+
+    records = state["records"]
+    if idx < 0 or idx >= len(records):
+        forced = _route_force_fail(
+            state, f"record index {idx} out of range len={len(records)}"
+        )
+        return (topk_weights, topk_ids) if forced is None else (topk_weights, topk_ids)
+    rec = records[idx]
+    forced_all = rec.get("topk_ids_of_layer") if isinstance(rec, dict) else None
+    if not torch.is_tensor(forced_all):
+        forced = _route_force_fail(state, f"record {idx} has no tensor topk_ids_of_layer")
+        return (topk_weights, topk_ids) if forced is None else (topk_weights, topk_ids)
+    if layer < 0 or layer >= int(forced_all.shape[0]):
+        forced = _route_force_fail(
+            state, f"layer {layer} out of forced tensor shape {tuple(forced_all.shape)}"
+        )
+        return (topk_weights, topk_ids) if forced is None else (topk_weights, topk_ids)
+
+    forced_ids = forced_all[layer]
+    forced_weights = None
+    forced_weights_all = rec.get("topk_weights_of_layer") if isinstance(rec, dict) else None
+    if torch.is_tensor(forced_weights_all):
+        forced_weights = forced_weights_all[layer]
+    if forced_ids.dim() != topk_ids.dim():
+        forced = _route_force_fail(
+            state,
+            f"record {idx} layer {layer} dim mismatch forced={tuple(forced_ids.shape)} live={tuple(topk_ids.shape)}",
+        )
+        return (topk_weights, topk_ids) if forced is None else (topk_weights, topk_ids)
+    if any(int(forced_ids.shape[d]) < int(topk_ids.shape[d]) for d in range(topk_ids.dim())):
+        forced = _route_force_fail(
+            state,
+            f"record {idx} layer {layer} shape too small forced={tuple(forced_ids.shape)} live={tuple(topk_ids.shape)}",
+        )
+        return (topk_weights, topk_ids) if forced is None else (topk_weights, topk_ids)
+
+    forced_ids = forced_ids[tuple(slice(0, int(s)) for s in topk_ids.shape)]
+    if forced_weights is not None:
+        if forced_weights.dim() != topk_weights.dim():
+            forced = _route_force_fail(
+                state,
+                f"record {idx} layer {layer} weight dim mismatch forced={tuple(forced_weights.shape)} live={tuple(topk_weights.shape)}",
+            )
+            return (topk_weights, topk_ids) if forced is None else (topk_weights, topk_ids)
+        if any(int(forced_weights.shape[d]) < int(topk_weights.shape[d]) for d in range(topk_weights.dim())):
+            forced = _route_force_fail(
+                state,
+                f"record {idx} layer {layer} weight shape too small forced={tuple(forced_weights.shape)} live={tuple(topk_weights.shape)}",
+            )
+            return (topk_weights, topk_ids) if forced is None else (topk_weights, topk_ids)
+        forced_weights = forced_weights[tuple(slice(0, int(s)) for s in topk_weights.shape)]
+    forced_valid = forced_ids >= 0
+    physical_to_logical = state.get("physical_to_logical")
+    logical_ids = None
+    if torch.is_tensor(physical_to_logical):
+        # Recorder dumps store routed ids in the server's physical expert space.
+        # Always recover logical ids first. Non-EP model paths then consume
+        # logical ids directly, while EP paths remap logical ids into the live
+        # profile's current physical expert space.
+        static_physical = forced_ids.clamp_min(0).to(dtype=torch.long)
+        logical_ids = physical_to_logical[layer, static_physical]
+        valid_logical = torch.where(forced_valid, logical_ids, torch.zeros_like(logical_ids))
+        logical_dev = valid_logical.to(device=topk_ids.device, dtype=topk_ids.dtype)
+        if expert_location_dispatch_info is not None:
+            forced_ids = topk_ids_logical_to_physical(logical_dev, expert_location_dispatch_info)
+        else:
+            forced_ids = logical_dev
+        forced_valid_dev = forced_valid.to(device=topk_ids.device)
+    else:
+        # Older recorder dumps may already be in logical expert space.
+        logical_ids = forced_ids.clamp_min(0).to(dtype=torch.long)
+        forced_ids = forced_ids.to(device=topk_ids.device, dtype=topk_ids.dtype)
+        forced_valid_dev = forced_valid.to(device=topk_ids.device)
+    if bool(torch.any(~forced_valid_dev).item()):
+        forced_ids = torch.where(forced_valid_dev, forced_ids, topk_ids)
+
+    if forced_weights is not None:
+        forced_weights = forced_weights.to(device=topk_weights.device, dtype=topk_weights.dtype)
+        finite_weights = torch.isfinite(forced_weights)
+        weight_valid = forced_valid_dev & finite_weights
+        topk_weights = torch.where(weight_valid, forced_weights, topk_weights)
+    else:
+        topk_weights = _route_force_weights_for_ids(
+            state,
+            logical_ids,
+            forced_valid,
+            topk_weights,
+            router_logits,
+            renormalize,
+            scoring_func,
+        )
+
+    state["forced_calls"] = int(state.get("forced_calls", 0)) + 1
+    calls = int(state["forced_calls"])
+    if calls <= 3 or calls % 500 == 0:
+        print(
+            f"[route-force] forced call={calls} record={idx} layer={layer} shape={tuple(topk_ids.shape)}",
+            flush=True,
+        )
+    return topk_weights, forced_ids
+
+
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
@@ -1041,7 +1295,19 @@ def select_experts(
             N,  # base id for shared experts
         )
 
-    get_global_expert_distribution_recorder().on_select_experts(topk_ids=topk_ids)
+    topk_weights, topk_ids = _maybe_force_route_topk(
+        layer_id,
+        topk_weights,
+        topk_ids,
+        router_logits,
+        expert_location_dispatch_info,
+        renormalize=renormalize,
+        scoring_func=scoring_func,
+    )
+
+    get_global_expert_distribution_recorder().on_select_experts(
+        topk_ids=topk_ids, topk_weights=topk_weights
+    )
     get_global_experts_capturer().capture(
         layer_id=layer_id,
         topk_ids=topk_ids,

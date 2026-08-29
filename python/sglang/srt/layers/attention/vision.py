@@ -34,7 +34,13 @@ _is_npu = is_npu()
 _is_hip = is_hip()
 
 if _is_cuda:
-    from sgl_kernel.flash_attn import flash_attn_varlen_func
+    try:
+        from sgl_kernel.flash_attn import flash_attn_varlen_func
+    except ImportError as exc:
+        flash_attn_varlen_func = None
+        _flash_attn_import_error = exc
+    else:
+        _flash_attn_import_error = None
 
 if _is_npu:
     import torch_npu
@@ -348,6 +354,10 @@ class VisionFlash3Attention(nn.Module):
     ):
         if not _is_cuda:
             raise Exception("VisionFlash3Attention is only available for cuda")
+        if flash_attn_varlen_func is None:
+            raise ImportError(
+                "VisionFlash3Attention requires sgl_kernel.flash_attn, but it could not be imported."
+            ) from _flash_attn_import_error
         super().__init__()
         use_data_parallel = (
             kwargs["use_data_parallel"] if "use_data_parallel" in kwargs else False

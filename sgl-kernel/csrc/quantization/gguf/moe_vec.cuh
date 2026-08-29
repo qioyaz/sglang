@@ -51,6 +51,57 @@ static __global__ void moe_vec_q(
   }
 }
 
+// Two Q8_1 activation approximations are accumulated in fp32 before the warp
+// reduction and the single scalar_t store. In particular, do not store the
+// primary result as bf16/fp16 before applying the much smaller correction.
+template <typename scalar_t, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+static __global__ void moe_vec_q_residual(
+    const void* __restrict__ vx,
+    const void* __restrict__ vy,
+    const void* __restrict__ vy_residual,
+    scalar_t* __restrict__ dst,
+    const int* topk_ids,
+    const int topk,
+    const int ncols,
+    const int nrows,
+    const int token_stride) {
+  const auto row = blockIdx.x * blockDim.y + threadIdx.y;
+  const auto token = blockIdx.z / topk;
+  const auto expert = topk_ids[blockIdx.z];
+
+  if (row >= nrows) {
+    return;
+  }
+
+  const int blocks_per_row = ncols / qk;
+  const int blocks_per_warp = vdr * WARP_SIZE / qi;
+
+  float tmp = 0.0f;
+
+  const block_q_t* x = ((const block_q_t*)vx) + expert * nrows * blocks_per_row;
+  const block_q8_1* y = (const block_q8_1*)(((const int*)vy) + token * token_stride);
+  const block_q8_1* y_residual =
+      (const block_q8_1*)(((const int*)vy_residual) + token * token_stride);
+
+  for (auto i = threadIdx.x / (qi / vdr); i < blocks_per_row; i += blocks_per_warp) {
+    const int ibx = row * blocks_per_row + i;
+    const int iby = i * (qk / QK8_1);
+    const int iqs = vdr * (threadIdx.x % (qi / vdr));
+
+    tmp += vec_dot_q_cuda(&x[ibx], &y[iby], iqs);
+    tmp += vec_dot_q_cuda(&x[ibx], &y_residual[iby], iqs);
+  }
+
+#pragma unroll
+  for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+    tmp += SGLANG_SHFL_XOR_SYNC(uint32_t(-1), tmp, mask);
+  }
+
+  if (threadIdx.x == 0) {
+    dst[blockIdx.z * nrows + row] = tmp;
+  }
+}
+
 template <typename scalar_t>
 static void moe_vec_q4_0_q8_1_cuda(
     const void* vx,
@@ -204,6 +255,27 @@ static void moe_vec_q4_K_q8_1_cuda(
 }
 
 template <typename scalar_t>
+static void moe_vec_q4_K_q8_1_residual_cuda(
+    const void* vx,
+    const void* vy,
+    const void* vy_residual,
+    scalar_t* dst,
+    const int* topk_ids,
+    const int top_k,
+    const int tokens,
+    const int ncols,
+    const int nrows,
+    const int token_stride,
+    cudaStream_t stream) {
+  const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
+  const dim3 block_nums(block_num_y, 1, tokens * top_k);
+  const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
+  moe_vec_q_residual<scalar_t, QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, vy_residual, dst, topk_ids, top_k, ncols, nrows, token_stride);
+}
+
+template <typename scalar_t>
 static void moe_vec_q5_K_q8_1_cuda(
     const void* vx,
     const void* vy,
@@ -239,6 +311,27 @@ static void moe_vec_q6_K_q8_1_cuda(
   const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
   moe_vec_q<scalar_t, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>
       <<<block_nums, block_dims, 0, stream>>>(vx, vy, dst, topk_ids, top_k, ncols, nrows, token_stride);
+}
+
+template <typename scalar_t>
+static void moe_vec_q6_K_q8_1_residual_cuda(
+    const void* vx,
+    const void* vy,
+    const void* vy_residual,
+    scalar_t* dst,
+    const int* topk_ids,
+    const int top_k,
+    const int tokens,
+    const int ncols,
+    const int nrows,
+    const int token_stride,
+    cudaStream_t stream) {
+  const int block_num_y = (nrows + GGML_CUDA_MMV_Y - 1) / GGML_CUDA_MMV_Y;
+  const dim3 block_nums(block_num_y, 1, tokens * top_k);
+  const dim3 block_dims(WARP_SIZE, GGML_CUDA_MMV_Y, 1);
+  moe_vec_q_residual<scalar_t, QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>
+      <<<block_nums, block_dims, 0, stream>>>(
+          vx, vy, vy_residual, dst, topk_ids, top_k, ncols, nrows, token_stride);
 }
 
 template <typename scalar_t>

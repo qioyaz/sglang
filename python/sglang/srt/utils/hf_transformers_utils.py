@@ -63,6 +63,8 @@ from sglang.srt.configs import (
     NemotronHConfig,
     Olmo3Config,
     Qwen3NextConfig,
+    Qwen3_5Config,
+    Qwen3_5MoeConfig,
     Step3VLConfig,
 
 )
@@ -88,6 +90,8 @@ _CONFIG_REGISTRY: List[Type[PretrainedConfig]] = [
     Olmo3Config,
     KimiLinearConfig,
     Qwen3NextConfig,
+    Qwen3_5Config,
+    Qwen3_5MoeConfig,
     FalconH1Config,
     DotsVLMConfig,
     DotsOCRConfig,
@@ -625,3 +629,21 @@ def check_gguf_file(model: Union[str, os.PathLike]) -> bool:
     with open(model, "rb") as f:
         header = f.read(4)
     return header == b"GGUF"
+
+
+def get_rope_config(config):
+    """Get (rope_theta, rope_params) from config, supporting both v4 and v5.
+
+    Trust-remote-code configs or parent configs passed to sub-models may not
+    have the v5 ``rope_parameters`` property, so we fall back to the v4-style
+    ``config.rope_theta`` / ``config.rope_scaling`` attributes.
+
+    Returns:
+        (rope_theta, rope_params): In v5, rope_params is the full
+        rope_parameters dict (which subsumes rope_scaling and includes
+        rope_theta). In v4, rope_params is the rope_scaling dict or None.
+    """
+    rope_params = getattr(config, "rope_parameters", None)
+    if rope_params is not None:
+        return rope_params["rope_theta"], rope_params
+    return config.rope_theta, getattr(config, "rope_scaling", None)
