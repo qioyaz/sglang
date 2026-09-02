@@ -49,6 +49,18 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 
+_RETIRED_PATH_B_ENV = sorted(
+    name
+    for name in os.environ
+    if name.startswith("KT_PATH_B_") or name.startswith("KT_HSPB_")
+)
+if _RETIRED_PATH_B_ENV:
+    raise RuntimeError(
+        "PathB support has been retired; unset legacy environment variables: "
+        + ", ".join(_RETIRED_PATH_B_ENV)
+    )
+
+
 logger = logging.getLogger(__name__)
 
 # Global cache for GPU experts masks (initialized once per session)
