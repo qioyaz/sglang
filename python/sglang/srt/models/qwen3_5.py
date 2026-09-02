@@ -97,51 +97,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.hf_transformers_utils import get_processor, get_rope_config
 
-# ---- Path B (kt-kernel) integration — opt-in via KT_PATH_B_GGUF_PATH ----
-# Observation-only in Step 4b.0: when the env var is set, routing is
-# recorded and migrations happen in the background, but SGLang's existing
-# MoE compute is unchanged. Active substitution lands in Step 4b.1.
-try:
-    import os as _path_b_os
-    import sys as _path_b_sys
-    _KT_PY = _path_b_os.environ.get(
-        "KT_PATH_B_KT_KERNEL_PY",
-        "/home4T/zqy/ktransformers/kt-kernel/python",
-    )
-    if _KT_PY not in _path_b_sys.path:
-        _path_b_sys.path.insert(0, _KT_PY)
-    import sglang_integration as _path_b_int  # noqa: N816
-    _HAS_PATH_B = True
-except ImportError as _path_b_ie:
-    # Narrow catch: Path B is optional, and a missing module is the ONLY
-    # legitimate reason to disable it silently. Any other failure
-    # (NameError, AttributeError, RuntimeError) indicates a real bug in
-    # the integration and must surface, not be swallowed.
-    _path_b_int = None
-    _HAS_PATH_B = False
-    # EXCEPT: if the user explicitly requested Path B via
-    # KT_PATH_B_GGUF_PATH, a missing module is NOT a legitimate silent
-    # disable — the user asked for the feature and isn't getting it.
-    # Fail loudly with a message that names the paths involved.
-    if _path_b_os.environ.get("KT_PATH_B_GGUF_PATH"):
-        raise RuntimeError(
-            f"KT_PATH_B_GGUF_PATH is set but `sglang_integration` could "
-            f"not be imported from {_KT_PY!r}: {_path_b_ie}. "
-            f"Either set KT_PATH_B_KT_KERNEL_PY to point at the correct "
-            f"kt-kernel/python directory, or unset KT_PATH_B_GGUF_PATH "
-            f"to disable Path B."
-        ) from _path_b_ie
-
-# Path B reshuffle mode (production). The legacy KT_PATH_B_ACTIVE
-# (hybrid_forward substitution) path is deprecated — see the 2026-04-17
-# "Architectural pivot" entry in BUILD_LOG.md for why reshuffle over
-# SGLang's existing infrastructure is the production surface.
-_PATH_B_RESHUFFLE_MODE = (
-    _path_b_os.environ.get("KT_PATH_B_RESHUFFLE", "").strip().lower()
-    in ("1", "true", "yes", "on")
-)
-
-
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -1577,22 +1532,6 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             self.num_fused_shared_experts = self._get_num_fused_shared_experts()
 
         self.enable_shared_expert_fusion = self.num_fused_shared_experts > 0
-
-        # ---- Path B integration bootstrap (opt-in via KT_PATH_B_GGUF_PATH) ----
-        # Reshuffle mode is the production path.
-        if _HAS_PATH_B and _PATH_B_RESHUFFLE_MODE:
-            text_config = getattr(config, 'text_config', config)
-            _path_b_int.try_prepare_from_env(
-                num_layers=text_config.num_hidden_layers,
-                num_experts=text_config.num_experts,
-                hidden_size=text_config.hidden_size,
-                moe_intermediate_size=text_config.moe_intermediate_size,
-                device=torch.device(
-                    'cuda',
-                    torch.cuda.current_device() if torch.cuda.is_available() else 0,
-                ),
-                first_moe_layer=0,
-            )
 
     def _get_num_fused_shared_experts(self):
         if not (

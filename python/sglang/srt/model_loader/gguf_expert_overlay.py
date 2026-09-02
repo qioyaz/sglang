@@ -1769,12 +1769,6 @@ def prepare_gguf_expert_overlay(
                 == "full_packed_resident_upper_bound",
             }
         )
-        if isinstance(module.quant_method, KTEPWrapperMethod):
-            # KTEP's normal post-load hook runs before this overlay has
-            # materialized the uint8 parameters. Attach Path B only now, when
-            # stable packed slot addresses and initial bytes are final.
-            module.quant_method._try_attach_path_b_layer(module)
-
     if len(residency_modes) != 1:
         raise RuntimeError(f"Mixed GGUF routed residency modes are unsupported: {sorted(residency_modes)}")
     residency_mode = next(iter(residency_modes))

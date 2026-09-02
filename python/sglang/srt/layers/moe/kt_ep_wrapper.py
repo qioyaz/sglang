@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from multiprocessing import shared_memory
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 import torch.distributed as dist
@@ -47,80 +47,6 @@ try:
     KTRANSFORMERS_AVAILABLE = True
 except ImportError:
     KTRANSFORMERS_AVAILABLE = False
-
-
-# ---- Path B (kt-kernel) reshuffle integration — opt-in via
-# ---- KT_PATH_B_RESHUFFLE=1 + KT_PATH_B_GGUF_PATH. Separate from the
-# ---- legacy active-substitution path in qwen3_moe.py's forward_normal.
-# ---- Under this flag, SGLang's KTEPWrapperMethod keeps handling forward
-# ---- normally; Path B just dynamically chooses WHICH experts are
-# ---- resident, via EMA-driven reshuffle at configurable cadence.
-try:
-    import sys as _path_b_sys
-    _KT_PY = os.environ.get(
-        "KT_PATH_B_KT_KERNEL_PY",
-        "/home4T/zqy/ktransformers/kt-kernel/python",
-    )
-    if _KT_PY not in _path_b_sys.path:
-        _path_b_sys.path.insert(0, _KT_PY)
-    import sglang_integration as _path_b_int  # noqa: N816
-    _HAS_PATH_B = True
-except ImportError as _path_b_ie:
-    _path_b_int = None
-    _HAS_PATH_B = False
-    if os.environ.get("KT_PATH_B_GGUF_PATH") and os.environ.get(
-        "KT_PATH_B_RESHUFFLE", ""
-    ).strip().lower() in ("1", "true", "yes", "on"):
-        raise RuntimeError(
-            f"KT_PATH_B_RESHUFFLE is set but `sglang_integration` could "
-            f"not be imported from {_KT_PY!r}: {_path_b_ie}. Either fix "
-            f"KT_PATH_B_KT_KERNEL_PY or unset KT_PATH_B_RESHUFFLE."
-        ) from _path_b_ie
-
-_PATH_B_RESHUFFLE_ENABLED = (
-    _HAS_PATH_B and os.environ.get("KT_PATH_B_RESHUFFLE", "").strip().lower()
-    in ("1", "true", "yes", "on")
-)
-
-
-def _parse_path_b_layer_allowlist(raw: str) -> Optional[Set[int]]:
-    raw = raw.strip()
-    if not raw:
-        return None
-    layers: Set[int] = set()
-    for part in raw.split(","):
-        item = part.strip()
-        if not item:
-            continue
-        if "-" in item:
-            lo_s, hi_s = item.split("-", 1)
-            lo, hi = int(lo_s), int(hi_s)
-            if hi < lo:
-                lo, hi = hi, lo
-            layers.update(range(lo, hi + 1))
-        else:
-            layers.add(int(item))
-    return layers
-
-
-_PATH_B_CAPTURE_LAYER_ALLOWLIST = (
-    _parse_path_b_layer_allowlist(
-        os.environ.get("KT_PATH_B_PROFILE_GUARDED_LAYER_ALLOWLIST", "")
-    )
-    if os.environ.get("KT_PATH_B_PROFILE_GUARDED", "").strip().lower()
-    in ("1", "true", "yes", "on")
-    else None
-)
-
-
-def _path_b_capture_enabled_for_layer(layer_idx: int) -> bool:
-    return (
-        _PATH_B_RESHUFFLE_ENABLED
-        and (
-            _PATH_B_CAPTURE_LAYER_ALLOWLIST is None
-            or int(layer_idx) in _PATH_B_CAPTURE_LAYER_ALLOWLIST
-        )
-    )
 
 
 logger = logging.getLogger(__name__)
@@ -2063,13 +1989,6 @@ class ReferenceColdFFNBackend(PIMFunctionalBackend):
             recorder.on_gpu_expert_mask(
                 owner.kt_config.layer_idx, owner.gpu_experts_mask_cuda
             )
-        if _path_b_capture_enabled_for_layer(owner.kt_config.layer_idx) and owner.tp_rank == 0:
-            _path_b_int.path_b_capture_observation(
-                owner.kt_config.layer_idx,
-                topk_ids,
-                topk_weights=topk_weights,
-                gate_input=x,
-            )
         return PIMFunctionalResult(
             combine_input=StandardCombineInput(hidden_states=output),
             event=event,
@@ -2404,11 +2323,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         # CUDA tensors for inference (will be set in create_weights)
         self.gpu_experts_mask_cuda = None
         self.logical_to_gpu_index_cuda = None
-        self._path_b_install_stream: Optional[torch.cuda.Stream] = None
-        self._path_b_install_event: Optional[torch.cuda.Event] = None
-        self._path_b_async_install = os.environ.get(
-            "KT_HSPB_ASYNC_INSTALL", "0"
-        ).strip().lower() not in ("0", "false", "no", "off")
 
         self.gpu_prefill_token_threshold = kt_config.gpu_prefill_token_threshold or 0
         self._full_init_args = None
@@ -2593,20 +2507,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                     )
                 self.wrapper.load_weights(physical_to_logical_map_cpu)
 
-            if _PATH_B_RESHUFFLE_ENABLED and _path_b_int is not None:
-                _path_b_int.path_b_notify_packed_source_native_ready(
-                    self.kt_config.layer_idx
-                )
-
-        # 3. Path B reshuffle integration: hand this layer's final GPU
-        # expert BF16 tensors to Path B as per-slot {gate, up, down}
-        # slices. Under A (aliased), the pool writes through directly.
-        # Under B (KT_PATH_B_COPYOUT=1), the pool owns its own memory
-        # and copies out to these slices post-reshuffle — SGLang code
-        # here is unaware of the mode switch.
-        if _PATH_B_RESHUFFLE_ENABLED and self.tp_rank == 0:
-            self._try_attach_path_b_layer(layer)
-
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: "MoeRunnerConfig"
     ):
@@ -2700,76 +2600,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             topk_ids,
             self.gpu_experts_mask,
             self._cxl_pim_logical_to_cpu_slot_cpu(),
-        )
-
-    def _path_b_exact_routed_experts(self, topk_ids: torch.Tensor) -> List[int]:
-        """Materialize the exact current-layer route set for the model-thread gate."""
-
-        flat_ids = topk_ids.detach().cpu().reshape(-1)
-        expert_limit = int(self.gpu_experts_mask.numel())
-        routed: Set[int] = set()
-        for raw_expert in flat_ids.tolist():
-            expert = int(raw_expert)
-            if expert < 0 or expert >= expert_limit:
-                raise RuntimeError(
-                    "KT Path B current-layer route is outside the logical expert range: "
-                    f"layer={self.kt_config.layer_idx}, expert={expert}, "
-                    f"expert_limit={expert_limit}"
-                )
-            routed.add(expert)
-        return sorted(routed)
-
-    def _gate_path_b_cpu_admission_for_current_routes(
-        self, topk_ids: torch.Tensor
-    ) -> Optional[Dict[str, Any]]:
-        if (
-            self.tp_rank != 0
-            or not self._cxl_pim_slot_mode_enabled()
-            or not _HAS_PATH_B
-            or _path_b_int is None
-        ):
-            return None
-        required = getattr(
-            _path_b_int,
-            "path_b_cpu_admission_route_gate_required",
-            None,
-        )
-        if not callable(required):
-            raise RuntimeError(
-                "KT Path B CPU-admission route-gate predicate unavailable"
-            )
-        if not required(int(self.kt_config.layer_idx)):
-            return None
-        return _path_b_int.path_b_gate_cpu_admission_bundles_for_layer_routes(
-            int(self.kt_config.layer_idx),
-            self._path_b_exact_routed_experts(topk_ids),
-        )
-
-    def _settle_path_b_cpu_admission_after_cpuinfer_drain(
-        self,
-        *,
-        drain_proven: bool,
-    ) -> Optional[Dict[str, Any]]:
-        if (
-            self.tp_rank != 0
-            or not self._cxl_pim_slot_mode_enabled()
-            or not _HAS_PATH_B
-            or _path_b_int is None
-        ):
-            return None
-        return _path_b_int.path_b_settle_cpu_admission_bundles_after_cpuinfer_drain(
-            int(self.kt_config.layer_idx), drain_proven=drain_proven
-        )
-
-    def _cpuinfer_sync_proves_host_drain(self) -> bool:
-        """Whether BaseMoEWrapper.sync_forward blocks on CPUInfer.sync()."""
-
-        cpu_infer = None if self.wrapper is None else getattr(
-            self.wrapper, "cpu_infer", None
-        )
-        return bool(
-            cpu_infer is not None
-            and not hasattr(cpu_infer, "sync_with_cuda_stream")
         )
 
     def _acquire_cxl_pim_cpu_slot_leases(self, topk_ids: torch.Tensor) -> List[object]:
@@ -2882,14 +2712,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         result = self._pim_functional_backend.compute(layer, dispatch_output, misses)
         if result is None:
             return None
-        if _HAS_PATH_B and _path_b_int is not None:
-            try:
-                decode_token = _path_b_int.get_global_path_b_decode_token()
-            except Exception:
-                decode_token = None
-            if decode_token is not None:
-                result.event.setdefault('decode_token', int(decode_token))
-                result.event.setdefault('decode_token_source', 'path_b_global_tokens_seen')
         if self._pim_timing_backend is not None:
             self._pim_timing_backend.record_cold_event(result.event)
         return result.combine_input
@@ -2913,14 +2735,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         result = self._pim_functional_backend.compute(layer, dispatch_output, misses)
         if result is None:
             return None
-        if _HAS_PATH_B and _path_b_int is not None:
-            try:
-                decode_token = _path_b_int.get_global_path_b_decode_token()
-            except Exception:
-                decode_token = None
-            if decode_token is not None:
-                result.event.setdefault("decode_token", int(decode_token))
-                result.event.setdefault("decode_token_source", "path_b_global_tokens_seen")
         if self._pim_timing_backend is not None:
             self._pim_timing_backend.record_cold_event(result.event)
         return result.combine_input
@@ -3046,10 +2860,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
-        install_event = self._path_b_install_event
-        if install_event is not None and x.is_cuda:
-            torch.cuda.current_stream(x.device).wait_event(install_event)
-            self._path_b_install_event = None
 
         # Record GPU expert mask for distribution tracking (rank 0 only)
         # Use gpu_experts_mask_cuda which is already on GPU for CUDA graph compatibility
@@ -3075,12 +2885,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             result = ctx.gpu_method.apply(ctx.gpu_layer, dispatch_output)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
-            # The device-wide synchronization proves any publish authorized
-            # by the prior token has drained, but this full-GPU token must not
-            # authorize a new bundle.
-            self._settle_path_b_cpu_admission_after_cpuinfer_drain(
-                drain_proven=True
-            )
             compute_time = (time.perf_counter() - t_compute) * 1000.0
 
             # Dynamic expert update: analyze batch and update GPU experts
@@ -3113,39 +2917,19 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
             self._fill_cxl_pim_slots_for_future(topk_ids)
             return result
 
-        # Exact-route CPU-admission gate.  This is deliberately after the
-        # full-GPU fallback return (that path never authorizes a publish) and
-        # before current-token cold classification, READY lease acquisition,
-        # or any CPUInfer forward/direct-cold enqueue.  The source either
-        # cuts off a conflicting whole bundle, holds a not-yet-loaded bundle,
-        # or enqueues one native K1/K2 publish task.
-        self._gate_path_b_cpu_admission_for_current_routes(topk_ids)
-
         cxl_pim_misses = self._cxl_pim_runtime_misses(topk_ids)
         if cxl_pim_misses:
-            cold_result = None
-            try:
-                cold_result = self._try_cxl_pim_direct_packed_cpu_cold(
+            cold_result = self._try_cxl_pim_direct_packed_cpu_cold(
+                layer,
+                dispatch_output,
+                cxl_pim_misses,
+            )
+            if cold_result is None:
+                cold_result = self._try_cxl_pim_reference_fallback(
                     layer,
                     dispatch_output,
                     cxl_pim_misses,
                 )
-                if cold_result is None:
-                    cold_result = self._try_cxl_pim_reference_fallback(
-                        layer,
-                        dispatch_output,
-                        cxl_pim_misses,
-                    )
-            finally:
-                # A non-None direct-cold/reference result proves that one of
-                # those synchronous backends actually ran to completion.  If
-                # both adapters declined the miss, no CPUInfer drain happened
-                # and an authorized publish must remain pending until a later
-                # explicit stream dependency proves completion.
-                if cold_result is not None:
-                    self._settle_path_b_cpu_admission_after_cpuinfer_drain(
-                        drain_proven=True
-                    )
             if cold_result is not None:
                 self._fill_cxl_pim_slots_for_future(topk_ids)
                 return cold_result
@@ -3154,7 +2938,6 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
         cxl_pim_cpu_slot_leases = self._acquire_cxl_pim_cpu_slot_leases(topk_ids)
         cpu_task_submitted = False
         cpu_task_synced = False
-        cpu_admission_host_settled = False
 
         staging_buffer = None
         try:
@@ -3208,340 +2991,14 @@ class KTEPWrapperMethod(FusedMoEMethodBase):
                 if self._hybrid_fp32_partials_enabled():
                     output = output.to(dtype=x.dtype)
 
-            # CPU-only extensions fall back to CPUInfer.sync(), which is a
-            # real host drain.  CUDA-aware extensions instead enqueue a host
-            # callback and return immediately; those bundles remain pending
-            # until the next same-layer D2H gate/tick proves completion.
-            if cpu_task_synced and self._cpuinfer_sync_proves_host_drain():
-                self._settle_path_b_cpu_admission_after_cpuinfer_drain(
-                    drain_proven=True
-                )
-                cpu_admission_host_settled = True
-
-            # Path B reshuffle hook — CUDA-graph-safe sampling only.
-            # The full observe / decide / install loop lives OUTSIDE the
-            # captured region (driven by ModelRunner._forward_raw via
-            # `path_b_tick_before_forward`). Here we only record this
-            # layer's topk_ids into a preallocated GPU observation buffer
-            # via `.copy_` + `.fill_` — both graph-legal. The Python
-            # branches that used to fire here now run once per decode step
-            # in the runner-level tick.
-            if _path_b_capture_enabled_for_layer(self.kt_config.layer_idx) and self.tp_rank == 0:
-                _path_b_int.path_b_capture_observation(
-                    self.kt_config.layer_idx,
-                    dispatch_output.topk_output.topk_ids,
-                    topk_weights=dispatch_output.topk_output.topk_weights,
-                    gate_input=x,
-                )
-
             return StandardCombineInput(hidden_states=output)
         finally:
             release_slots = True
             if cpu_task_submitted and not cpu_task_synced:
                 release_slots = self._sync_cxl_pim_staged_cpu_work_for_release(staging_buffer)
-            try:
-                if (
-                    cpu_task_submitted
-                    and release_slots
-                    and not cpu_admission_host_settled
-                    and self._cpuinfer_sync_proves_host_drain()
-                ):
-                    self._settle_path_b_cpu_admission_after_cpuinfer_drain(
-                        drain_proven=True
-                    )
-            finally:
-                if release_slots:
-                    self._release_cxl_pim_cpu_slot_leases(cxl_pim_cpu_slot_leases)
+            if release_slots:
+                self._release_cxl_pim_cpu_slot_leases(cxl_pim_cpu_slot_leases)
 
-    # ------- Path B reshuffle helpers (see `_PATH_B_RESHUFFLE_ENABLED`) -------
-
-    def _try_attach_path_b_layer(self, layer: torch.nn.Module) -> None:
-        """Hand the Path B integration per-slot {gate, up, down} BF16 views
-        of this layer's GPU expert tensors. Called from
-        `process_weights_after_loading` on rank 0 only, after the wrapper
-        has loaded CPU weights.
-
-        Tensor layout contract (BF16 `UnquantizedFusedMoEMethod` only):
-          - `layer.w13_weight`: [num_gpu_experts, 2I, H], gate=[:I], up=[I:]
-          - `layer.w2_weight`:  [num_gpu_experts, H, I]
-        For quantized GPU methods (FP8/INT4), weights are packed+scaled
-        and not BF16-aliasable — we fail loudly rather than attempt a
-        misshaped attach. Supporting those paths is future work.
-        """
-        if _path_b_int is None:
-            return
-        integ = _path_b_int.get_global_path_b_integration()
-        if integ is None:
-            return
-        if integ.is_finalized:
-            # Another layer on this rank raced us and finished everyone; this
-            # shouldn't happen under the per-layer sequential init but is
-            # defensive.
-            return
-        packed_w13 = getattr(layer, "w13_qweight", None)
-        packed_w2 = getattr(layer, "w2_qweight", None)
-        if packed_w13 is not None or packed_w2 is not None:
-            if packed_w13 is None or packed_w2 is None:
-                raise RuntimeError("Path B packed attach requires both w13_qweight and w2_qweight")
-            if isinstance(packed_w13, torch.nn.parameter.UninitializedParameter) or isinstance(
-                packed_w2, torch.nn.parameter.UninitializedParameter
-            ):
-                # DefaultModelLoader invokes this hook before GGUF overlay
-                # finalization. The overlay calls us again after materializing
-                # the stable-address packed slots.
-                return
-            if not bool(getattr(integ, "_packed_mode", False)):
-                raise RuntimeError(
-                    "GGUF packed expert overlay with Path B requires "
-                    "KT_PATH_B_PACKED_SLOTS=1"
-                )
-            if packed_w13.dtype != torch.uint8 or packed_w2.dtype != torch.uint8:
-                raise TypeError(
-                    f"Path B packed slots must be uint8, got {packed_w13.dtype}/{packed_w2.dtype}"
-                )
-            if packed_w13.dim() != 3 or packed_w2.dim() != 3:
-                raise RuntimeError(
-                    f"Path B packed slot shapes must be rank 3, got "
-                    f"{tuple(packed_w13.shape)}/{tuple(packed_w2.shape)}"
-                )
-            slot_count = int(packed_w13.shape[0])
-            intermediate = int(packed_w13.shape[1]) // 2
-            if int(packed_w13.shape[1]) != 2 * intermediate or int(packed_w2.shape[0]) != slot_count:
-                raise RuntimeError("Path B packed w13/w2 slot dimensions do not match")
-            if self.wrapper is None or not callable(
-                getattr(self.wrapper, "begin_packed_gpu_promotion", None)
-            ):
-                raise RuntimeError(
-                    "Path B packed attach requires the bounded LLAMAFILE CPU/backing adapter"
-                )
-            slot_tensors = [
-                {
-                    "gate": packed_w13[slot, :intermediate, :],
-                    "up": packed_w13[slot, intermediate:, :],
-                    "down": packed_w2[slot],
-                }
-                for slot in range(slot_count)
-            ]
-            integ.attach_layer(
-                self.kt_config.layer_idx,
-                slot_tensors,
-                packed_source=self.wrapper,
-            )
-            self._finish_path_b_layer_attach(layer, packed_w13.device)
-            return
-        if not (hasattr(layer, "w13_weight") and hasattr(layer, "w2_weight")):
-            raise RuntimeError(
-                f"Path B reshuffle requires BF16 (UnquantizedFusedMoEMethod) "
-                f"GPU expert weights, but layer {self.kt_config.layer_idx} "
-                f"lacks w13_weight/w2_weight (likely a quantized gpu_method). "
-                f"Unset KT_PATH_B_RESHUFFLE to run without Path B reshuffle."
-            )
-        w13 = layer.w13_weight  # [N, 2I, H]
-        w2 = layer.w2_weight    # [N, H, I]
-        if w13.dtype != torch.bfloat16 or w2.dtype != torch.bfloat16:
-            raise RuntimeError(
-                f"Path B reshuffle expects BF16 GPU expert tensors, got "
-                f"w13_weight.dtype={w13.dtype}, w2_weight.dtype={w2.dtype}. "
-                f"Unset KT_PATH_B_RESHUFFLE."
-            )
-        if w13.dim() != 3 or w2.dim() != 3:
-            raise RuntimeError(
-                f"Path B: unexpected GPU expert weight shapes "
-                f"w13={tuple(w13.shape)}, w2={tuple(w2.shape)} — expected "
-                f"[N, 2I, H] and [N, H, I]."
-            )
-        N = w13.shape[0]
-        I_half = w13.shape[1] // 2
-        H = w13.shape[2]
-        if w13.shape[1] != 2 * I_half or w2.shape != (N, H, I_half):
-            raise RuntimeError(
-                f"Path B: GPU expert weight shape mismatch w13={tuple(w13.shape)} "
-                f"w2={tuple(w2.shape)}"
-            )
-        # Assemble per-slot dict of BF16 views. Under copy-out the pool
-        # writes into its own tensors and copies here; under aliasing the
-        # pool's dequant kernel writes directly into these views.
-        slot_tensors = []
-        for s in range(N):
-            slot_tensors.append({
-                "gate": w13[s][:I_half, :],
-                "up":   w13[s][I_half:, :],
-                "down": w2[s],
-            })
-        integ.attach_layer(self.kt_config.layer_idx, slot_tensors)
-
-        self._finish_path_b_layer_attach(layer, w13.device)
-
-    def _finish_path_b_layer_attach(
-        self, layer: torch.nn.Module, slot_device: torch.device
-    ) -> None:
-        """Register graph-safe driver state and exact initial slot owners."""
-
-        if _path_b_int is None:
-            return
-        integ = _path_b_int.get_global_path_b_integration()
-        if integ is None:
-            return
-
-        # Register CUDA-graph-safe driver state for this layer:
-        # obs buffer size comes from the server's max decode graph bs
-        # (stashed on the layer by SGLang when --cuda-graph-max-bs is
-        # honored); fall back to a conservative 256 (buffer is tiny,
-        # ~8 KB/layer at K=8). Topk K is read from the model config
-        # via layer.top_k.
-        obs_max_B = getattr(layer, "cuda_graph_max_bs", None)
-        if obs_max_B is None:
-            # Try server-args stash that KTEPWrapperMethod sets up at init.
-            obs_max_B = getattr(self, "_cuda_graph_max_bs", None)
-        if obs_max_B is None:
-            obs_max_B = 256
-        obs_K = int(getattr(layer, "top_k", 8))
-        hidden_dim = getattr(layer, "hidden_size", 0) or getattr(self, "_hidden_size", 0)
-        integ.attach_layer_driver(
-            layer_id=self.kt_config.layer_idx,
-            num_gpu_experts=self.num_gpu_experts,
-            device=slot_device,
-            obs_max_B=int(obs_max_B),
-            obs_K=obs_K,
-            install_callback=self._install_path_b_update,
-            hidden_dim=hidden_dim,
-        )
-
-        # Seed the pool with initial frequency-based placement so it knows
-        # which experts are already on GPU (avoids unnecessary re-promotes).
-        slot_to_logical = self.gpu_index_to_logical.detach().to(
-            dtype=torch.int64, device="cpu"
-        )
-        expert_to_slot = {
-            int(expert): int(slot)
-            for slot, expert in enumerate(slot_to_logical.tolist())
-            if int(expert) >= 0
-        }
-        integ.seed_pool_from_initial_placement(
-            self.kt_config.layer_idx, expert_to_slot,
-        )
-
-    def _install_path_b_update(
-        self,
-        update: "_path_b_int.ReshuffleUpdate",
-    ) -> None:
-        """Install a Path B reshuffle update into wrapper + CPU-wrapper state.
-
-        Called from `PathBIntegration.tick_between_forwards` (OUTSIDE any
-        captured CUDA graph) via the install callback registered in
-        `_try_attach_path_b_layer`. All writes are in-place `.copy_` into
-        tensors whose addresses the captured graph already holds, so the
-        NEXT graph replay reads the fresh mask / mapping / weights.
-
-        Per-layer atomicity: the `update` object carries a self-consistent
-        mask + mapping + resident triple built inside `maybe_reshuffle`;
-        even if a later layer's install raises, this layer's state is
-        left fully updated — never split mid-tensor.
-        """
-        # LOG_DEMOTED_FOR_OVERHEAD: was logger.info; 48 formatted log
-        # writes per round is measurable. info-level still fires once at
-        # first install per session via the debug handler if needed.
-        logger.debug(
-            "Path B reshuffle: layer %d installed (promoted=%d demoted=%d "
-            "resident=%d alignments_total=%d)",
-            self.kt_config.layer_idx,
-            len(update.alignment_report.promoted),
-            len(update.alignment_report.demoted),
-            int(update.gpu_experts_mask_cpu.sum().item()),
-            _path_b_int.get_global_path_b_integration().runtime._alignments_performed,
-        )
-        if getattr(update, "delta_install", False) and hasattr(self, "logical_to_gpu_index"):
-            promoted = list(update.alignment_report.promoted)
-            demoted = list(update.alignment_report.demoted)
-            device = self.logical_to_gpu_index_cuda.device
-            if demoted:
-                demoted_cpu = torch.tensor(demoted, dtype=torch.long, device="cpu")
-                demoted_cuda = demoted_cpu.to(device=device, non_blocking=True)
-                self.gpu_experts_mask_cuda[demoted_cuda] = False
-                self.logical_to_gpu_index_cuda[demoted_cuda] = -1
-                mask_idx = demoted_cpu if self.gpu_experts_mask.device.type == "cpu" else demoted_cuda
-                l2g_idx = demoted_cpu if self.logical_to_gpu_index.device.type == "cpu" else demoted_cuda
-                self.gpu_experts_mask[mask_idx] = False
-                self.logical_to_gpu_index[l2g_idx] = -1
-                if self.wrapper is not None:
-                    wrapper_mask = self.wrapper.gpu_experts_mask
-                    wrapper_idx = demoted_cpu if wrapper_mask.device.type == "cpu" else demoted_cuda
-                    wrapper_mask[wrapper_idx] = False
-            if promoted:
-                promoted_cpu = torch.tensor(promoted, dtype=torch.long, device="cpu")
-                promoted_cuda = promoted_cpu.to(device=device, non_blocking=True)
-                slot_list = getattr(update, "delta_promoted_slots", None)
-                if slot_list is not None:
-                    promoted_slots_cpu = torch.tensor(slot_list, dtype=torch.int32, device="cpu")
-                    promoted_slots = promoted_slots_cpu.to(device=device, non_blocking=True)
-                else:
-                    promoted_slots = update.logical_to_gpu_index_cuda[promoted_cuda]
-                    promoted_slots_cpu = promoted_slots.cpu()
-                self.gpu_experts_mask_cuda[promoted_cuda] = True
-                self.logical_to_gpu_index_cuda[promoted_cuda] = promoted_slots
-                mask_idx = promoted_cpu if self.gpu_experts_mask.device.type == "cpu" else promoted_cuda
-                l2g_idx = promoted_cpu if self.logical_to_gpu_index.device.type == "cpu" else promoted_cuda
-                l2g_slots = promoted_slots_cpu if self.logical_to_gpu_index.device.type == "cpu" else promoted_slots
-                self.gpu_experts_mask[mask_idx] = True
-                self.logical_to_gpu_index[l2g_idx] = l2g_slots
-                if self.wrapper is not None:
-                    wrapper_mask = self.wrapper.gpu_experts_mask
-                    wrapper_idx = promoted_cpu if wrapper_mask.device.type == "cpu" else promoted_cuda
-                    wrapper_mask[wrapper_idx] = True
-            self.gpu_index_to_logical = update.gpu_index_to_logical_cpu
-            return
-
-        _install_t0 = time.perf_counter_ns()
-        _t_log = 0.0
-        _t_mask = 0.0
-        _t_l2g = 0.0
-        _t_cpu = 0.0
-        _t_wrapper = 0.0
-        _async_enqueued = False
-        if (
-            self._path_b_async_install
-            and self.gpu_experts_mask_cuda is not None
-            and self.gpu_experts_mask_cuda.device.type == "cuda"
-        ):
-            device = self.gpu_experts_mask_cuda.device
-            if self._path_b_install_stream is None:
-                self._path_b_install_stream = torch.cuda.Stream(device=device)
-            stream = self._path_b_install_stream
-            with torch.cuda.stream(stream):
-                _tm0 = time.perf_counter_ns()
-                self.gpu_experts_mask_cuda.copy_(update.gpu_experts_mask_cpu, non_blocking=True)
-                _t_mask = (time.perf_counter_ns() - _tm0) / 1e6
-                _tl0 = time.perf_counter_ns()
-                self.logical_to_gpu_index_cuda.copy_(update.logical_to_gpu_index_cuda, non_blocking=True)
-                _t_l2g = (time.perf_counter_ns() - _tl0) / 1e6
-            event = torch.cuda.Event()
-            event.record(stream)
-            self._path_b_install_event = event
-            _async_enqueued = True
-        else:
-            _tm0 = time.perf_counter_ns()
-            self.gpu_experts_mask_cuda.copy_(update.gpu_experts_mask_cpu)
-            _t_mask = (time.perf_counter_ns() - _tm0) / 1e6
-            _tl0 = time.perf_counter_ns()
-            self.logical_to_gpu_index_cuda.copy_(update.logical_to_gpu_index_cuda)
-            _t_l2g = (time.perf_counter_ns() - _tl0) / 1e6
-        _tc0 = time.perf_counter_ns()
-        self.gpu_experts_mask = update.gpu_experts_mask_cpu
-        self.logical_to_gpu_index = update.logical_to_gpu_index_cuda.cpu()
-        self.gpu_index_to_logical = update.gpu_index_to_logical_cpu
-        _t_cpu = (time.perf_counter_ns() - _tc0) / 1e6
-        _tw0 = time.perf_counter_ns()
-        update_kt_wrapper_masks(self.wrapper, update.gpu_experts_mask_cpu)
-        _t_wrapper = (time.perf_counter_ns() - _tw0) / 1e6
-        update.install_timings_ms = {
-            "poll_cb_log": _t_log,
-            "poll_cb_mask_cuda": _t_mask,
-            "poll_cb_l2g_cuda": _t_l2g,
-            "poll_cb_cpu_state": _t_cpu,
-            "poll_cb_wrapper_mask": _t_wrapper,
-            "poll_cb_total_inner": (time.perf_counter_ns() - _install_t0) / 1e6,
-            "poll_cb_async_enqueued": 1.0 if _async_enqueued else 0.0,
-        }
 
     def _update_gpu_experts_from_batch(
         self,

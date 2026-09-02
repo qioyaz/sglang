@@ -27,38 +27,6 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
-# ---- Path B (kt-kernel) integration — opt-in via KT_PATH_B_GGUF_PATH ----
-# Production surface is reshuffle mode (KT_PATH_B_RESHUFFLE=1): routing
-# observation is captured inside KTEPWrapperMethod.apply via a CUDA-graph-
-# safe obs buffer, and ModelRunner._forward_raw drives the decide+install
-# tick between replays. See sglang_integration.py::tick_between_forwards.
-try:
-    import os as _path_b_os
-    import sys as _path_b_sys
-    _KT_PY = _path_b_os.environ.get(
-        "KT_PATH_B_KT_KERNEL_PY",
-        "/home4T/zqy/ktransformers/kt-kernel/python",
-    )
-    if _KT_PY not in _path_b_sys.path:
-        _path_b_sys.path.insert(0, _KT_PY)
-    import sglang_integration as _path_b_int  # noqa: N816
-    _HAS_PATH_B = True
-except ImportError as _path_b_ie:
-    _path_b_int = None
-    _HAS_PATH_B = False
-    if _path_b_os.environ.get("KT_PATH_B_GGUF_PATH"):
-        raise RuntimeError(
-            f"KT_PATH_B_GGUF_PATH is set but `sglang_integration` could "
-            f"not be imported from {_KT_PY!r}: {_path_b_ie}. "
-            f"Set KT_PATH_B_KT_KERNEL_PY to the correct kt-kernel/python "
-            f"directory, or unset KT_PATH_B_GGUF_PATH to disable Path B."
-        ) from _path_b_ie
-
-_PATH_B_RESHUFFLE_MODE = (
-    _path_b_os.environ.get("KT_PATH_B_RESHUFFLE", "").strip().lower()
-    in ("1", "true", "yes", "on")
-)
-
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags, compute_overlap_args
 from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,
@@ -2801,29 +2769,6 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
             }
         )
         self.capture_aux_hidden_states = False
-
-        # ---- Path B integration bootstrap (production: reshuffle mode) ----
-        # No-op unless KT_PATH_B_GGUF_PATH and KT_PATH_B_RESHUFFLE=1 are set.
-        # `try_prepare_from_env` returns an UNFINALIZED integration; each
-        # MoE layer's KTEPWrapperMethod.process_weights_after_loading calls
-        # attach_layer + attach_layer_driver, finalizing on the last one.
-        # Runner-level tick in ModelRunner._forward_raw drives observation
-        # + reshuffle so this model's forward() stays Path-B-free.
-        if _HAS_PATH_B and _PATH_B_RESHUFFLE_MODE:
-            _path_b_int.try_prepare_from_env(
-                num_layers=config.num_hidden_layers,
-                num_experts=config.n_routed_experts,
-                hidden_size=config.hidden_size,
-                moe_intermediate_size=config.moe_intermediate_size,
-                device=torch.device(
-                    "cuda",
-                    torch.cuda.current_device() if torch.cuda.is_available() else 0,
-                ),
-                # DSV2 starts MoE at layer `first_k_dense_replace` (dense
-                # prefix before that). Path B's obs + reshuffle logic
-                # short-circuits for layer_id < first_moe_layer.
-                first_moe_layer=int(getattr(config, "first_k_dense_replace", 0)),
-            )
 
         self.nsa_enable_prefill_cp = is_nsa_enable_prefill_cp()
         if self.nsa_enable_prefill_cp:

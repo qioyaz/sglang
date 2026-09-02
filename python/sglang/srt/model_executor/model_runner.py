@@ -2285,30 +2285,6 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         reinit_attn_backend: bool = False,
         split_forward_count: int = 1,
     ) -> ModelRunnerOutput:
-        # === Path B CUDA-graph-safe reshuffle tick ===
-        # Runs OUTSIDE any captured CUDA graph, BEFORE replay/eager forward.
-        # Consumes the previous replay's per-layer topk_ids (written into
-        # GPU obs buffers by kt_ep_wrapper.apply) into the EMA predictor,
-        # advances cadence, and installs pending reshuffle updates via
-        # in-place `.copy_` through wrapper tensors whose addresses the
-        # captured graph already holds. No-op if Path B isn't active.
-        # See kt-kernel/python/sglang_integration.py tick_between_forwards.
-        try:
-            import sglang_integration as _path_b_int  # noqa: PLC0415
-            _path_b_int.path_b_tick_before_forward(forward_batch)
-        except ImportError:
-            _path_b_int = None
-        except Exception:
-            # Tick itself raised — roll back snapshot and propagate so
-            # the normal error path (above) kicks in. abort_step is
-            # idempotent / safe under partial state.
-            if _path_b_int is not None:
-                try:
-                    _path_b_int.path_b_abort_current_step()
-                except Exception:
-                    pass
-            raise
-
         mode_check = (
             forward_batch.forward_mode.is_cpu_graph
             if self.device == "cpu"
@@ -2321,21 +2297,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         )
 
         if can_run_graph:
-            try:
-                ret = self.graph_runner.replay(
-                    forward_batch,
-                    skip_attn_backend_init=skip_attn_backend_init,
-                    pp_proxy_tensors=pp_proxy_tensors,
-                )
-            except BaseException:
-                # Graph replay raised — the tick above already snapshotted
-                # EMA + cadence. Roll back so a retry doesn't double-count.
-                if _path_b_int is not None:
-                    try:
-                        _path_b_int.path_b_abort_current_step()
-                    except Exception:
-                        pass
-                raise
+            ret = self.graph_runner.replay(
+                forward_batch,
+                skip_attn_backend_init=skip_attn_backend_init,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
             return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 
         # For MLP sync
@@ -2355,37 +2321,28 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 server_args=self.server_args,
             )
 
-        try:
-            if forward_batch.forward_mode.is_decode():
-                ret = self.forward_decode(
-                    forward_batch,
-                    skip_attn_backend_init=skip_attn_backend_init,
-                    pp_proxy_tensors=pp_proxy_tensors,
-                )
-            elif forward_batch.forward_mode.is_split_prefill():
-                ret = self.forward_split_prefill(
-                    forward_batch,
-                    reinit_attn_backend=reinit_attn_backend,
-                    forward_count=split_forward_count,
-                )
-            elif forward_batch.forward_mode.is_extend(include_draft_extend_v2=True):
-                ret = self.forward_extend(
-                    forward_batch,
-                    skip_attn_backend_init=skip_attn_backend_init,
-                    pp_proxy_tensors=pp_proxy_tensors,
-                )
-            elif forward_batch.forward_mode.is_idle():
-                ret = self.forward_idle(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
-            else:
-                raise ValueError(f"Invalid forward mode: {forward_batch.forward_mode}")
-        except BaseException:
-            # Eager forward raised — roll back the Path B tick snapshot.
-            if _path_b_int is not None:
-                try:
-                    _path_b_int.path_b_abort_current_step()
-                except Exception:
-                    pass
-            raise
+        if forward_batch.forward_mode.is_decode():
+            ret = self.forward_decode(
+                forward_batch,
+                skip_attn_backend_init=skip_attn_backend_init,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+        elif forward_batch.forward_mode.is_split_prefill():
+            ret = self.forward_split_prefill(
+                forward_batch,
+                reinit_attn_backend=reinit_attn_backend,
+                forward_count=split_forward_count,
+            )
+        elif forward_batch.forward_mode.is_extend(include_draft_extend_v2=True):
+            ret = self.forward_extend(
+                forward_batch,
+                skip_attn_backend_init=skip_attn_backend_init,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
+        elif forward_batch.forward_mode.is_idle():
+            ret = self.forward_idle(forward_batch, pp_proxy_tensors=pp_proxy_tensors)
+        else:
+            raise ValueError(f"Invalid forward mode: {forward_batch.forward_mode}")
 
         if (
             forward_batch.global_num_tokens_cpu is not None
